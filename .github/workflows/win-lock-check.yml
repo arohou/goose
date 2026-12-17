@@ -1,0 +1,96 @@
+# THROWAWAY: evidence for aaif-goose/goose#11618, not part of the product.
+#
+# Does the ACP client build lock still cover a compiler that outlives the process the lock
+# recorded, on a real Windows kernel? Runs the real build scripts of two commits, holds the real
+# tsc still with a preload, and interrupts the build in the ways listed in
+# .github/win-lock-check/lock-interrupt.test.cjs.
+#
+#   OLD 3f0f50261  control. Windows starts tsc through cmd.exe and the desktop script through pnpm,
+#                  so the lock records a wrapper. Expected: the "kill the recorded child"
+#                  scenarios (2b, 4b) and the process-chain check (1) FAIL; the leg is allowed to
+#                  fail and its results are read from the job summary.
+#   NEW 1a0652444  node runs tsc directly, so the recorded child is the compiler. Expected: every
+#                  scenario passes. This leg is a real pass/fail.
+#
+# Runs only on its own branch or by hand; nothing here is reachable from the product branches.
+name: Windows lock check (throwaway)
+
+on:
+  push:
+    branches:
+      - ci/win-lock-check-11618
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: ${{ matrix.label }}
+    runs-on: windows-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: OLD design 3f0f50261 (control)
+            ref: 3f0f502614af05b1e295c949d88cb4d1e2861444
+            expect: fail
+          - label: NEW design 1a0652444
+            ref: 1a06524446637b9ed0647cf6b0a0b6f05f724f0d
+            expect: pass
+    steps:
+      - name: Checkout harness
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          path: harness
+          sparse-checkout: .github/win-lock-check
+          persist-credentials: false
+
+      - name: Checkout code under test
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ matrix.ref }}
+          path: code
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1  # v7.1.0
+        with:
+          node-version: 24.10.0
+
+      - name: Install pnpm
+        run: npm install -g pnpm@10.30.3
+
+      # --ignore-scripts: the desktop postinstall would run the build under test (and download
+      # electron) before the harness has set anything up.
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile --ignore-scripts
+        working-directory: code/ui
+
+      - name: Expectation for this leg
+        shell: bash
+        run: |
+          {
+            echo "## ${{ matrix.label }}"
+            echo
+            echo "Code under test: \`${{ matrix.ref }}\`. Expected on this leg: **${{ matrix.expect }}**."
+            echo
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Interrupt scenarios
+        id: tests
+        continue-on-error: ${{ matrix.expect == 'fail' }}
+        run: node --test harness/.github/win-lock-check/lock-interrupt.test.cjs
+        env:
+          CODE_DIR: ${{ github.workspace }}\code
+          CODE_LABEL: ${{ matrix.label }}
+
+      - name: Outcome versus expectation
+        if: always()
+        shell: bash
+        run: |
+          {
+            echo
+            echo "Test step outcome: **${{ steps.tests.outcome }}** (expected: ${{ matrix.expect }})."
+          } >> "$GITHUB_STEP_SUMMARY"
