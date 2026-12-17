@@ -217,7 +217,7 @@ async function interrupt(ev, { entry, secondEntry, kill, slowMs }) {
 
   ev.mark("kill", `killing the ${kill} (pid ${target}) with a hard kill, no tree: ${await procs.kill(target)}`);
   const after = await procs.list();
-  const survivors = after.filter(isCompiler).map((p) => p.pid);
+  const survivors = after.filter(isCompiler).map((p) => p.pid).filter(procs.isAlive);
   ev.log(`compilers still running right after the kill: [${survivors.join(", ")}]`);
   ev.log(`lock directory exists: ${fs.existsSync(LOCK)}; stamp exists: ${fs.existsSync(STAMP)}`);
   if (kill === "holder") {
@@ -237,6 +237,9 @@ async function interrupt(ev, { entry, secondEntry, kill, slowMs }) {
   let distAtStamp = null;
   const deadline = Date.now() + 360000;
   while (!second.exit && Date.now() < deadline) {
+    // List first, then probe: listing can take seconds on a runner, and a first compiler that
+    // exits meanwhile must not be counted as alive against a second build that started after it.
+    const listing = await procs.list();
     const alive = survivors.filter(procs.isAlive);
     if (!alive.length && !state.goneAt) {
       state.goneAt = Date.now();
@@ -248,7 +251,7 @@ async function interrupt(ev, { entry, secondEntry, kill, slowMs }) {
       ev.log("second build now holds the lock");
       if (alive.length) violate(`second build took the lock while the first build's compiler [${alive}] was still running`);
     }
-    const fresh = (await procs.list()).filter(isCompiler).filter((p) => !seenCompilers.has(p.pid));
+    const fresh = listing.filter(isCompiler).filter((p) => !seenCompilers.has(p.pid));
     if (fresh.length && !state.tsc) {
       state.tsc = Date.now();
       ev.log(`second build's compiler started: ${describe(fresh[0])}`);
@@ -315,10 +318,13 @@ function scenario(name, fn) {
       await killStragglers(ev).catch((error) => ev.log(`cleanup failed: ${error.message}`));
     }
     rows.push({ name, failure, lines: ev.lines });
+    record(rows[rows.length - 1]);
     if (failure) throw failure;
   });
 }
 
+// Scenario 1 is structural: it asks for the shape the new design promises, which the old design
+// never did, so it fails there by construction. Scenarios 2b and 4b are the behavioural evidence.
 scenario("1. process chain: the recorded child is the compiler, with no wrapper between it and the lock holder", async (ev) => {
   const { first, rec, list, compilers } = await launchAndObserve(ev, "pkg", 30000);
   const recorded = list.find((p) => p.pid === rec);
@@ -350,17 +356,30 @@ scenario("4b. desktop entry point, kill the recorded child: no unguarded compile
   await interrupt(ev, { entry: "desktop-force", secondEntry: "desktop", kill: "recorded-child", slowMs: 60000 });
 });
 
+// Written after every scenario, so a job that is killed part-way still leaves its evidence behind.
+function record(row) {
+  if (process.env.RESULTS_FILE) {
+    fs.writeFileSync(process.env.RESULTS_FILE, JSON.stringify(rows.map((r) => ({ name: r.name, passed: !r.failure })), null, 2));
+  }
+  const summary = process.env.GITHUB_STEP_SUMMARY;
+  if (!summary) return;
+  const first = row.failure ? String(row.failure.message).split("\n")[0].replace(/\|/g, "\\|").slice(0, 300) : "";
+  fs.appendFileSync(
+    summary,
+    `#### ${row.name}\n\n**${row.failure ? "FAIL" : "pass"}** ${first}\n\n<details><summary>evidence</summary>\n\n\`\`\`\n${row.lines.join("\n")}\n\`\`\`\n\n</details>\n\n`,
+  );
+}
+
 after(() => {
   const summary = process.env.GITHUB_STEP_SUMMARY;
   if (!summary) return;
-  const out = [
-    `### ${process.env.CODE_LABEL || "code under test"}`,
+  const table = [
+    `### ${process.env.CODE_LABEL || "code under test"}: results`,
     "",
-    "| Scenario | Result | First failure |",
-    "| --- | --- | --- |",
-    ...rows.map((r) => `| ${r.name} | ${r.failure ? "FAIL" : "pass"} | ${r.failure ? String(r.failure.message).split("\n")[0].replace(/\|/g, "\\|").slice(0, 300) : ""} |`),
+    "| Scenario | Result |",
+    "| --- | --- |",
+    ...rows.map((r) => `| ${r.name} | ${r.failure ? "FAIL" : "pass"} |`),
     "",
-    ...rows.map((r) => `<details><summary>${r.name}</summary>\n\n\`\`\`\n${r.lines.join("\n")}\n\`\`\`\n\n</details>\n`),
   ];
-  fs.appendFileSync(summary, `${out.join("\n")}\n`);
+  fs.appendFileSync(summary, `${table.join("\n")}\n`);
 });
