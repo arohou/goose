@@ -11,10 +11,16 @@
 //
 // Expected outcomes (see the workflow): the NEW design (node runs tsc directly, so the recorded
 // child IS the compiler) passes every scenario. The OLD design (shell:true on Windows, so the
-// recorded child is cmd.exe or pnpm) records a wrapper: killing the wrapper orphans the compiler
-// while the lock is released, so "kill the recorded child" is expected to FAIL there. Killing the
-// lock holder or the compiler itself is expected to pass on both, because the wrapper is still
-// alive in the first case and gone with the compiler in the second.
+// recorded child is cmd.exe or pnpm) fails 1, 2, 2b, 4a and 4b and passes only 3.
+//
+// Why killing the lock HOLDER is not a "the compiler survives" scenario on Windows: libuv puts every
+// non-detached child it spawns in its own job object with KILL_ON_JOB_CLOSE | SILENT_BREAKAWAY_OK.
+// When the holder dies, its DIRECT child is killed with it, and that child's own children silently
+// break away and live on. So with the new design (the compiler is the direct child) a holder kill
+// takes the compiler down too, and the stale lock must simply be reclaimed promptly. With the old
+// design (cmd.exe or pnpm is the direct child) the compiler under it survives with the lock
+// released, which is the hole. These scenarios therefore do not assume a survivor: they log
+// whether one exists, enforce the invariant if it does, and enforce prompt reclaim if it does not.
 "use strict";
 
 const { test, after } = require("node:test");
@@ -221,10 +227,10 @@ async function interrupt(ev, { entry, secondEntry, kill, slowMs }) {
   ev.log(`compilers still running right after the kill: [${survivors.join(", ")}]`);
   ev.log(`lock directory exists: ${fs.existsSync(LOCK)}; stamp exists: ${fs.existsSync(STAMP)}`);
   if (kill === "holder") {
-    assert.ok(
-      survivors.includes(compilerPids[0]),
-      `the compiler (pid ${compilerPids[0]}) died with the lock holder, so there is nothing to protect: ` +
-        `either the SLOW_MS window was missed or the compiler is tied to its parent here`,
+    ev.log(
+      survivors.includes(compilerPids[0])
+        ? `the compiler (pid ${compilerPids[0]}) SURVIVED the holder kill, so the lock has to keep other builds out`
+        : `the compiler (pid ${compilerPids[0]}) did NOT survive the holder kill (killed with its parent), so the stale lock has to be reclaimed promptly`,
     );
   }
   if (kill === "compiler") assert.ok(!survivors.includes(compilerPids[0]), "taskkill did not stop the compiler");
@@ -270,6 +276,17 @@ async function interrupt(ev, { entry, secondEntry, kill, slowMs }) {
   ev.log(`timeline: killed ${new Date(ev.marks.kill).toISOString()}; first compiler gone ${state.goneAt ? new Date(state.goneAt).toISOString() : "never seen"}; ` +
     `second lock ${state.acquired ? new Date(state.acquired).toISOString() : "not seen"}; second compiler ${state.tsc ? new Date(state.tsc).toISOString() : "not seen"}`);
 
+  if (kill === "holder" && !survivors.length) {
+    // Nothing is left to protect: the dead holder's lock and its dead recorded child must be
+    // reclaimed at once, not waited out (the lock times out after 10 minutes).
+    const startedAt = ev.marks["second-start"];
+    if (!state.acquired) violate("second build never took over the dead holder's lock");
+    else {
+      const took = (state.acquired - startedAt) / 1000;
+      ev.log(`second build reclaimed the dead holder's lock after ${took.toFixed(1)}s`);
+      if (took > 30) violate(`second build took ${took.toFixed(0)}s to reclaim a lock whose holder and compiler were both dead`);
+    }
+  }
   if (aliveAtStart.length) {
     if (!/Waiting for another goose ACP client build to finish/.test(second.output)) {
       violate("the first compiler was running when the second build started, but the second never printed that it was waiting");
@@ -336,7 +353,7 @@ scenario("1. process chain: the recorded child is the compiler, with no wrapper 
   assert.equal(compilers[0].ppid, first.pid, `the compiler's parent is pid ${compilers[0].ppid}, not the lock holder (pid ${first.pid})`);
 });
 
-scenario("2. kill the lock holder mid-compile: the compiler survives and a second build must wait for it", async (ev) => {
+scenario("2. kill the lock holder mid-compile: whatever survives it keeps a second build out, a dead lock is reclaimed promptly", async (ev) => {
   await interrupt(ev, { entry: "pkg", kill: "holder", slowMs: 30000 });
 });
 
@@ -348,7 +365,7 @@ scenario("3. kill the compiler: the build fails, the lock is released and a fres
   await interrupt(ev, { entry: "pkg", kill: "compiler", slowMs: 30000 });
 });
 
-scenario("4a. desktop entry point, kill the lock holder: compiler survives, second launch waits, stamp only after", async (ev) => {
+scenario("4a. desktop entry point, kill the lock holder: survivors keep a second launch out, a dead lock is reclaimed, stamp only after", async (ev) => {
   await interrupt(ev, { entry: "desktop-force", secondEntry: "desktop", kill: "holder", slowMs: 30000 });
 });
 
